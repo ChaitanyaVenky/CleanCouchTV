@@ -1,0 +1,26 @@
+# Per-TV state written by setup.sh (package lists, the working debloat list, your choice)
+state/
+
+# Python
+cleanyourtv/tools/venv/
+.venv/
+__pycache__/
+*.pyc
+
+# ADB private keys: anyone with these gets a shell on every TV that trusts them
+cleanyourtv/tools/adbkey/
+adbkey
+adbkey.pub
+
+# Couch TV: your settings, secrets, downloaded apps and per-TV undo records
+couchtv/config.json
+couchtv/.env
+couchtv/dist/
+couchtv/tv-home/tvs/
+couchtv/bridge/data/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

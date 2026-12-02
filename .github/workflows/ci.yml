@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install requirements
+        run: pip install -r requirements.txt
+      - name: Shell syntax
+        run: |
+          for f in setup.sh restore.sh cleanyourtv/tools/*.sh couchtv/tv-home/tools/*.sh; do
+            bash -n "$f" && echo "ok $f"
+          done
+      - name: Python compiles
+        run: python -m compileall -q scripts cleanyourtv/tools couchtv/tv-home/tools couchtv/scripts couchtv/bridge
+      - name: Helper tests (no TV needed)
+        run: python -m unittest discover -s tests -v

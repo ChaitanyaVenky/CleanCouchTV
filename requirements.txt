@@ -1,0 +1,5 @@
+# Everything setup.sh needs, installed into cleanyourtv/tools/venv.
+# ADB client used by both the debloat tools and the Couch TV installer:
+-r cleanyourtv/tools/requirements.txt
+# Optional: finds TVs on your Wi-Fi (couchtv/scripts/find-tvs.py).
+zeroconf==0.151.5

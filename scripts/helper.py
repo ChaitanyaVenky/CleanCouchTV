@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""Non-interactive helpers for setup.sh. Standard library only (plus cleanyourtv/tools on the path).
+
+    helper.py match   <packages.txt> <model> <device> <brand>   rank tested lists in cleanyourtv/examples
+    helper.py prepare <out.txt> <packages.txt> <homes.txt> <list> [<list> ...]
+                                                             write the working debloat list for this TV
+    helper.py suggest <out.txt> <packages.txt> <homes.txt>   build a list from what tested lists agree on
+    helper.py show    <list>                                 number the packages in a working list
+    helper.py drop    <list> <n> [<n> ...]                   keep (comment out) packages by number
+    helper.py config  <out.json> <tv ip> <people> <country>  write couchtv/config.json from the example
+    helper.py sha256  <file> <SHA256SUMS.txt>                exit 0 only if the file matches its sum
+
+Every package name that ends up in a list is checked against the same pattern tools/disable.sh uses,
+so nothing that could carry shell syntax reaches the TV.
+"""
+import hashlib
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOLS = ROOT / "cleanyourtv" / "tools"
+EXAMPLES = ROOT / "cleanyourtv" / "examples"
+sys.path.insert(0, str(TOOLS))
+import match  # noqa: E402  (cleanyourtv/tools/match.py: list parsing and the tally over examples/)
+import recovery  # noqa: E402  (cleanyourtv/tools/recovery.py: PACKAGE_RE and the core-package guard)
+
+# Never disabled by this repo, whatever a list says: the TV's own home screens and the Google TV setup
+# wizard. The user may keep the stock OS, and Couch TV wants both left on (with them off some Google TVs
+# boot-loop after a restart). Packages that answer HOME on this TV are added at run time.
+ALWAYS_KEEP = {
+    "com.google.android.tvlauncher",
+    "com.google.android.apps.tv.launcherx",
+    "com.google.android.leanbacklauncher",
+    "com.google.android.tungsten.setupwraith",
+    "com.mitv.tvhome",
+    "com.amazon.tv.launcher",
+}
+# A package is suggested when at least this many tested lists disable it, and at least twice as many
+# disable it as keep it on.
+SUGGEST_MIN = 3
+
+
+def norm(text):
+    return re.sub(r"[^a-z0-9]", "", (text or "").lower())
+
+
+def read_names(path):
+    """Package names from a saved `pm list packages` answer or a bare list, one per line."""
+    if not path or not Path(path).exists():
+        return set()
+    names = set()
+    for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip().replace("package:", "", 1)
+        line = line.split("/", 1)[0].strip()  # query-activities prints package/activity
+        if recovery.PACKAGE_RE.fullmatch(line):
+            names.add(line)
+    return names
+
+
+def cmd_match(packages, model, device, brand):
+    """Print `score<TAB>folder<TAB>title` for the best matching example folders, best first."""
+    installed = read_names(packages)
+    m, d, b = norm(model), norm(device), norm(brand)
+    rows = []
+    for folder in sorted(p for p in EXAMPLES.iterdir() if p.is_dir()):
+        lists = sorted(folder.glob("debloat*.txt"))
+        if not lists:
+            continue
+        title, tv_brand = folder.name, ""
+        meta = folder / "tv.json"
+        if meta.exists():
+            try:
+                data = json.loads(meta.read_text(encoding="utf-8"))
+                title, tv_brand = data.get("tv") or title, data.get("brand") or ""
+            except (OSError, ValueError):
+                pass
+        header = "\n".join(lists[0].read_text(encoding="utf-8-sig", errors="replace").splitlines()[:6])
+        hay = norm(folder.name + " " + title + " " + header)
+        score = 0
+        if len(m) >= 3 and m in hay:
+            score += 10
+        if len(d) >= 3 and d in hay:
+            score += 6
+        if b and (b == norm(tv_brand) or b in norm(folder.name)):
+            score += 2
+        if score == 0:
+            continue
+        # Tie-break: how many of the list's packages this TV actually has.
+        off, _ = match.read_list(lists[0].read_text(encoding="utf-8-sig", errors="replace"))
+        overlap = len(installed & set(off)) if installed else 0
+        rows.append((score, overlap, folder.name, title))
+    rows.sort(key=lambda r: (-r[0], -r[1], r[2]))
+    for score, overlap, name, title in rows[:12]:
+        print(f"{score}\t{name}\t{title} ({overlap} of its packages are on this TV)")
+
+
+def write_list(out, entries, kept, source):
+    """entries: [(package, note)], kept: {package: reason}. Writes the working list disable.sh reads."""
+    lines = [
+        "# Working debloat list written by CleanCouchTV setup.sh",
+        f"# Source: {source}",
+        "# Every line is DISABLED with `pm disable-user --user 0`, never uninstalled.",
+        "# Undo: ./restore.sh (or cleanyourtv/tools/restore.sh with this same file).",
+        "# Do not edit this file after the debloat has run: the restore record is tied to it.",
+        "",
+    ]
+    for pkg, note in entries:
+        lines.append(f"{pkg}  # {note}" if note else pkg)
+    if kept:
+        lines += ["", "# Kept on by CleanCouchTV (home screens, setup wizard, or your choice):"]
+        lines += [f"# {pkg}  # {why}" for pkg, why in sorted(kept.items())]
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
+    Path(out).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def cmd_prepare(out, packages, homes, lists):
+    installed = read_names(packages)
+    keep = ALWAYS_KEEP | read_names(homes)
+    entries, kept, seen = [], {}, set()
+    for path in lists:
+        off, _ = match.read_list(Path(path).read_text(encoding="utf-8-sig", errors="replace"))
+        for pkg, note in off.items():
+            if pkg in seen:
+                continue
+            seen.add(pkg)
+            if installed and pkg not in installed:
+                continue  # not on this TV: nothing to do
+            if pkg in keep:
+                kept[pkg] = "home screen or setup wizard"
+            elif recovery.core_packages([pkg]):
+                kept[pkg] = "core Android package"
+            else:
+                entries.append((pkg, note))
+    source = ", ".join(os.path.relpath(p, ROOT).replace(os.sep, "/") for p in lists)
+    write_list(out, entries, kept, source)
+    print(len(entries))
+
+
+def cmd_suggest(out, packages, homes):
+    installed = sorted(read_names(packages))
+    if not installed:
+        sys.exit("no installed packages were read from the TV")
+    keep = ALWAYS_KEEP | read_names(homes)
+    counts, total = match.tally(installed, EXAMPLES)
+    never = set(recovery.core_packages(installed))
+    entries = []
+    for pkg in installed:
+        off, on, note = counts[pkg]
+        if pkg in never or pkg in keep or off < SUGGEST_MIN or off < 2 * on:
+            continue
+        label = f"disabled in {off} of {total} tested lists"
+        entries.append((pkg, f"{label}: {note}" if note else label))
+    write_list(out, entries, {}, f"suggested from {total} tested lists (packages most of them disable)")
+    print(len(entries))
+
+
+def list_packages(path):
+    """[(line index, package, note)] for the uncommented package lines of a working list."""
+    rows = []
+    for i, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines()):
+        body, _, note = line.partition("#")
+        words = body.split()
+        if words and not line.lstrip().startswith("#") and recovery.PACKAGE_RE.fullmatch(words[0]):
+            rows.append((i, words[0], note.strip()))
+    return rows
+
+
+def cmd_show(path):
+    for n, (_, pkg, note) in enumerate(list_packages(path), 1):
+        print(f"  {n:>3}. {pkg}" + (f"  ({note[:70]})" if note else ""))
+
+
+def cmd_drop(path, numbers):
+    rows = list_packages(path)
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
+    for raw in numbers:
+        if not raw.isdigit() or not 1 <= int(raw) <= len(rows):
+            print(f"  ignored '{raw}': not a number from the list", file=sys.stderr)
+            continue
+        i, pkg, _ = rows[int(raw) - 1]
+        lines[i] = f"# {pkg}  # kept on by your choice"
+        print(f"  keeping {pkg}")
+    Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def cmd_config(out, ip, people, country):
+    cfg = json.loads((ROOT / "couchtv" / "config.example.json").read_text(encoding="utf-8"))
+    cfg["tvs"][0]["ip"] = ip
+    names = [p.strip() for p in people.split(",") if p.strip()]
+    cfg["people"] = [{"id": f"person{i}", "name": n} for i, n in enumerate(names, 1)]
+    cfg.pop("weather", None)  # the example's Sydney is only a sample; add your own (couchtv/docs/CONFIG.md)
+    if re.fullmatch(r"[A-Za-z]{2}", country or ""):
+        cfg["country"] = country.upper()
+    Path(out).write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+
+def cmd_sha256(path, sums):
+    name = Path(path).name
+    want = None
+    for line in Path(sums).read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].lstrip("*").split("/")[-1] == name:
+            want = parts[0].lower()
+    if not want:
+        sys.exit(f"{name} is not listed in {sums}")
+    got = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    if got != want:
+        sys.exit(f"checksum mismatch for {name}: expected {want}, got {got}")
+    print(f"{name}: checksum OK")
+
+
+def main(argv):
+    if len(argv) < 2:
+        sys.exit(__doc__)
+    cmd, args = argv[1], argv[2:]
+    try:
+        if cmd == "match" and len(args) == 4:
+            cmd_match(*args)
+        elif cmd == "prepare" and len(args) >= 4:
+            cmd_prepare(args[0], args[1], args[2], args[3:])
+        elif cmd == "suggest" and len(args) == 3:
+            cmd_suggest(*args)
+        elif cmd == "show" and len(args) == 1:
+            cmd_show(args[0])
+        elif cmd == "drop" and len(args) >= 2:
+            cmd_drop(args[0], args[1:])
+        elif cmd == "config" and len(args) == 4:
+            cmd_config(*args)
+        elif cmd == "sha256" and len(args) == 2:
+            cmd_sha256(*args)
+        else:
+            sys.exit(__doc__)
+    except OSError as e:
+        sys.exit(f"{cmd}: {e}")
+
+
+if __name__ == "__main__":
+    main(sys.argv)
